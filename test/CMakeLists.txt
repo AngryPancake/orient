@@ -19,6 +19,10 @@ add_executable(orientest
     test_trigram.cc
 )
 
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(orientest PRIVATE ../src/watch_db.cpp)
+endif()
+
 target_include_directories(orientest PRIVATE ${GTEST_INCLUDE_DIRS})
 add_dependencies(orientest orie)
 target_link_libraries(orientest PRIVATE

@@ -98,11 +98,12 @@ void file_mem_chunk::add_last_chunk() {
     FILE *fp = fopen(_saving_path.c_str(), NATIVE_PATH("rb+"));
     if (fp == nullptr)
         throw std::runtime_error("Cannot write database");
-    fseek(fp, (_chunk_num + 1) * sizeof(size_t), SEEK_SET);
-    fwrite(_chunk_size_presum + _chunk_num + 1, sizeof(size_t), 1, fp);
-    fseek(fp, 0, SEEK_END);
-    fwrite(_unplaced_dat.data(), 1, cmprs_sz, fp);
-    fclose(fp);
+    const bool failed = fseek(fp, (_chunk_num + 1) * sizeof(size_t), SEEK_SET) ||
+        fwrite(_chunk_size_presum + _chunk_num + 1, sizeof(size_t), 1, fp) != 1 ||
+        fseek(fp, 0, SEEK_END) ||
+        fwrite(_unplaced_dat.data(), 1, cmprs_sz, fp) != cmprs_sz;
+    if (fclose(fp) != 0 || failed)
+        throw std::runtime_error("Cannot write database chunk");
     ++_chunk_num;
     _unplaced_dat.clear();
 }

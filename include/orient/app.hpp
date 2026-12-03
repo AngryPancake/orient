@@ -2,6 +2,7 @@
 #include <orient/pred_tree/async_job.hpp>
 #include <orient/fs/data_iter.hpp>
 #include <cassert>
+#include <functional>
 
 namespace orie {
 
@@ -28,7 +29,8 @@ private:
     void handle_connection_impl(int connfd);
 
 public:
-    static app os_default(fifo_thpool& pool);
+    using before_db_open = std::function<void(const str_t&)>;
+    static app os_default(fifo_thpool& pool, const before_db_open& before_open = {});
     static void rectify_path(orie::str_t& path);
 
     // Set path to database and read from it
@@ -37,6 +39,11 @@ public:
 
     // Scan filesystem, update database and write to the db file
     app& update_db();
+#ifdef __linux__
+    void build_staged_db(const str_t& path, const str_t& staging_directory);
+    std::vector<str_t> scan_roots() const;
+    bool is_pruned(const str_t& path) const;
+#endif
     app& set_db_path(const char_t* path);
 
     // Auto updating
@@ -71,7 +78,7 @@ public:
 
     // Read or write config files. Use the most recently passed
     // parameter if it is empty. THREAD UNSAFE
-    app& read_conf(str_t path = str_t());
+    app& read_conf(str_t path = str_t(), const before_db_open& before_open = {});
     app& write_conf(str_t path = str_t());
 
     // Returns whether the app object is in valid state

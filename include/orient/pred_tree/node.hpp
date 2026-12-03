@@ -4,6 +4,7 @@
 #include <memory>
 #include <iterator>
 #include <ctime>
+#include <cstdint>
 
 #include "excepts.hpp"
 

@@ -278,9 +278,54 @@ make -j$(nproc)
 sudo make install
 ```
 
+## Watch for filesystem changes on Linux
+
+Run `orient -conf /path/to/orient.conf -watchdb` in the foreground. Without
+`-conf`, Orient uses its default configuration. Use a separate Orient command
+with the same configuration to search. The watcher builds the shared database
+on startup and rebuilds it after changes to directory entries in any configured
+root. A batch starts after one second of quiet or after five seconds of
+continuous changes. Updating file contents alone does not trigger a rebuild.
+
+Mount NTFS and other local volumes before starting the watcher. The watcher
+uses one inotify subscription per indexed directory. If the watch limit is
+reached, Orient rebuilds immediately, then retries monitoring and updates the
+index every five minutes. An unavailable root is retried every ten seconds. The last
+published index remains available after a failed build, including when the
+tree contains too few entries for Orient's index format. Stop the watcher with
+Ctrl+C or SIGTERM. Restart it to load configuration changes.
+
 ## Caveats
 
 ### Multithreaded Read by Default
+
+To index independent directories in one database, add one `ROOT_PATH`
+per directory to the configuration and run `orient -updatedb`.
+
+```text
+ROOT_PATH `/home/me/docs`
+ROOT_PATH `/mnt/archive`
+```
+
+Search both trees with `orient / -name '*.pdf'`, or pass the desired
+directories before `-name`. With no search path, Orient starts from the
+current directory.
+
+Use one rule per line to exclude directories and their contents during
+`orient -updatedb`:
+
+```text
+IGNORED_PATH `/home/me/.cache`
+IGNORED_GLOB `/home/me/.*`
+IGNORED_REGEX `^/home/me/(?:[^/]+/)*\.[^/]+$`
+```
+
+Rules match absolute directory paths without a trailing separator.
+`IGNORED_PATH` is literal. Glob wildcards stay within one path component,
+so the example glob matches only direct children of `/home/me`.
+PCRE2 expressions can match any part of the path. Use anchors to limit
+where they match. Explicit scan roots and the branches leading to them
+stay reachable.
 
 Default config generation hard-codes some starting points and enables
 multithreaded read on all of them, which is suboptimal for rotational

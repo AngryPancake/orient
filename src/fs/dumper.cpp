@@ -2,6 +2,7 @@
 #include <orient/fs/trigram.hpp> // for `place_trigram`
 #include <orient/util/charconv_t.hpp>
 #include <algorithm>
+#include <filesystem>
 
 static void __place_a_name(orie::sv_t str, std::vector<std::byte>& d)
 {
@@ -43,10 +44,44 @@ namespace dmp {
 
 dumper::dir_info_t
 dumper::fetch_dir_info(str_t& fullpath) {
+    if (!_scan_roots.empty()) {
+        sv_t parent(fullpath);
+        if (parent.size() == 1)
+            parent = {};
+        dir_info_t branches;
+        bool inside_root = false;
+        for (const auto& root : _scan_roots) {
+            if (parent == root ||
+                (parent.size() > root.size() && parent.compare(0, root.size(), root) == 0 &&
+                 parent[root.size()] == separator)) {
+                inside_root = true;
+                break;
+            }
+            if (root.size() > parent.size() && root.compare(0, parent.size(), parent) == 0 &&
+                root[parent.size()] == separator) {
+                const auto start = parent.size() + 1;
+                const auto end = root.find(separator, start);
+                auto child = root.substr(start, end - start);
+                if (std::find(branches.first.begin(), branches.first.end(), child) ==
+                    branches.first.end())
+                    branches.first.push_back(std::move(child));
+            }
+        }
+        if (!inside_root)
+            return branches;
+    }
+
     const orie::char_t* c_fullpath = fullpath.c_str();
 #ifdef _WIN32
     if (c_fullpath[0] == separator)
         ++c_fullpath;
+#endif
+#ifdef _WIN32
+    str_t drive_path;
+    if (fullpath.size() == 3 && fullpath.back() == L':' && fullpath.front() == separator) {
+        drive_path = fullpath.substr(1) + separator;
+        c_fullpath = drive_path.c_str();
+    }
 #endif
     orie::dir_t* dirp = orie::opendir(c_fullpath);
     if (dirp == nullptr)
@@ -62,7 +97,11 @@ dumper::fetch_dir_info(str_t& fullpath) {
         if (ent->d_type == DT_UNKNOWN) {
             size_t len_orig = fullpath.size();
             (fullpath += separator) += ent->d_name;
-            ent->d_type = __handle_unknown_dtype(c_fullpath);
+            ent->d_type = __handle_unknown_dtype(fullpath.c_str()
+#ifdef _WIN32
+                + (fullpath.front() == separator)
+#endif
+            );
             fullpath.erase(len_orig);
         }
         if (ent->d_type == DT_DIR) {
@@ -192,6 +231,10 @@ size_t dumper::dump_concur(str_t& fullpath, size_t basename_len, arr2d_writer& w
         const str_t& subdir_basename = info.first.at(i);
         fullpath += subdir_basename;
         dir_info_t subdir_info = sub_dir_infos[i].get();
+        if (is_pruned(fullpath)) {
+            fullpath.erase(subname_since);
+            continue;
+        }
         if (is_noconcur(fullpath))
             nth_file = dump_noconcur(fullpath, subdir_basename.size(), w,
                                      subdir_info, nth_file);
@@ -214,7 +257,23 @@ size_t dumper::dump_concur(str_t& fullpath, size_t basename_len, arr2d_writer& w
     return nth_file;
 }
 
-void dumper::rebuild_database() {
+void dumper::rebuild_database(bool check_single_root) {
+    const auto roots = check_single_root && _scan_roots.empty()
+        ? std::vector<str_t>{_root_path} : _scan_roots;
+    for (const auto& root : roots) {
+#ifdef _WIN32
+        auto path = root.substr(1);
+        if (path.size() == 2 && path.back() == L':')
+            path.push_back(separator);
+#else
+        const auto& path = root;
+#endif
+        auto* dir = orie::opendir(path.c_str());
+        if (dir == nullptr)
+            throw std::runtime_error("Cannot open ROOT_PATH: " +
+                                     std::filesystem::path(path).u8string());
+        orie::closedir(dir);
+    }
     _index.clear();
     _invidx.clear();
 #ifdef _WIN32
@@ -225,7 +284,14 @@ void dumper::rebuild_database() {
     arr2d_writer w(_invidx.saving_path());
     size_t n_file;
 
-    if (_root_path.size() == 1) {
+    if (!_scan_roots.empty()) {
+        str_t root;
+        auto branches = fetch_dir_info(root);
+        if (is_noconcur(_root_path))
+            n_file = dump_noconcur(root, 0, w, branches, 0);
+        else
+            n_file = dump_concur(root, 0, w, branches, 0);
+    } else if (_root_path.size() == 1) {
 #ifdef _WIN32
         // On Windows, if root path is '\', dump all drives;
         // Dump fake root dir's metadata first.
@@ -313,9 +379,68 @@ void dumper::move_file(str_t path) {
     _invidx.move_file(std::move(path += NATIVE_PATH("_inv")));
 }
 
+void dumper::add_pruned_regex(str_t pattern) {
+    if (pattern.empty())
+        throw std::invalid_argument("IGNORED_REGEX requires a pattern");
+    int error;
+    PCRE2_SIZE offset;
+    std::shared_ptr<pcre2_code> code(pcre2_compile(
+        reinterpret_cast<PCRE2_SPTR>(pattern.data()), pattern.size(), 0,
+        &error, &offset, nullptr), pcre2_code_free);
+    if (!code) {
+        PCRE2_UCHAR message[256]{};
+        pcre2_get_error_message(error, message, 256);
+        throw std::invalid_argument("IGNORED_REGEX at offset " + std::to_string(offset) +
+            ": " + std::filesystem::path(reinterpret_cast<const char_t*>(message)).u8string());
+    }
+    _pruned_regexes.emplace_back(std::move(pattern), std::move(code));
+}
+
+static bool match_path_glob(sv_t pattern, sv_t path) {
+    for (;;) {
+        const auto pattern_end = pattern.find(separator);
+        const auto path_end = path.find(separator);
+        if ((pattern_end == sv_t::npos) != (path_end == sv_t::npos))
+            return false;
+        if (!glob_match(str_t(pattern.substr(0, pattern_end)).c_str(),
+                        str_t(path.substr(0, path_end)).c_str(), false))
+            return false;
+        if (path_end == sv_t::npos)
+            return true;
+        pattern.remove_prefix(pattern_end + 1);
+        path.remove_prefix(path_end + 1);
+    }
+}
+
 bool dumper::is_pruned(const str_t& fullp) {
-    return std::find(_pruned_paths.cbegin(), _pruned_paths.cend(),
-                     fullp) != _pruned_paths.cend();
+    for (const auto& root : _scan_roots) {
+        if (root == fullp ||
+            (root.size() > fullp.size() && root.compare(0, fullp.size(), fullp) == 0 &&
+             root[fullp.size()] == separator))
+            return false;
+    }
+    if (std::find(_pruned_paths.cbegin(), _pruned_paths.cend(), fullp) != _pruned_paths.cend())
+        return true;
+    sv_t path(fullp);
+#ifdef _WIN32
+    if (!path.empty() && path.front() == separator)
+        path.remove_prefix(1);
+#endif
+    for (const auto& glob : _pruned_globs) {
+        if (match_path_glob(glob, path))
+            return true;
+    }
+    if (!_pruned_regexes.empty()) {
+        thread_local std::unique_ptr<pcre2_match_data, decltype(&pcre2_match_data_free)>
+            match(pcre2_match_data_create(1, nullptr), pcre2_match_data_free);
+        for (const auto& regex : _pruned_regexes) {
+            // Zero is also a match when the capture vector is too small.
+            if (pcre2_match(regex.second.get(), reinterpret_cast<PCRE2_SPTR>(path.data()),
+                            path.size(), 0, 0, match.get(), nullptr) >= 0)
+                return true;
+        }
+    }
+    return false;
 }
 
 bool dumper::is_noconcur(const str_t& fullp) {
