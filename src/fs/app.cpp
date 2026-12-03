@@ -40,7 +40,10 @@ app& app::update_db() {
     std::shared_ptr<dmp::dumper> dumper_new(new dmp::dumper(db_path, _pool));
     dumper_new->_noconcur_paths = _dumper->_noconcur_paths;
     dumper_new->_root_path = _dumper->_root_path;
+    dumper_new->_scan_roots = _dumper->_scan_roots;
     dumper_new->_pruned_paths = _dumper->_pruned_paths;
+    dumper_new->_pruned_globs = _dumper->_pruned_globs;
+    dumper_new->_pruned_regexes = _dumper->_pruned_regexes;
 #ifndef _WIN32
     chmod(db_path.c_str(), 0600);
 #endif
@@ -54,6 +57,7 @@ app& app::update_db() {
         dumper_new.reset();
         // Move original data back.
         _dumper->move_file(db_path);
+        _dumper->set_remove_on_destroy(false);
         throw std::runtime_error(std::string("Updatedb failed: ") + e.what() +
             "\nThis is usually caused by invalid or inaccessible root path.");
     }
@@ -63,6 +67,30 @@ app& app::update_db() {
     _dumper = std::move(dumper_new);
     return *this;
 }
+
+#ifdef __linux__
+std::vector<str_t> app::scan_roots() const {
+    if (_dumper->_scan_roots.empty())
+        return {_dumper->_root_path};
+    return _dumper->_scan_roots;
+}
+
+bool app::is_pruned(const str_t& path) const {
+    return _dumper->is_pruned(path);
+}
+
+void app::build_staged_db(const str_t& path, const str_t& staging_directory) {
+    dmp::dumper staged(path, _pool);
+    staged._root_path = _dumper->_root_path;
+    staged._scan_roots = _dumper->_scan_roots;
+    staged._noconcur_paths = _dumper->_noconcur_paths;
+    staged._pruned_paths = _dumper->_pruned_paths;
+    staged._pruned_paths.push_back(staging_directory);
+    staged._pruned_globs = _dumper->_pruned_globs;
+    staged._pruned_regexes = _dumper->_pruned_regexes;
+    staged.rebuild_database(true);
+}
+#endif
 
 app& app::stop_auto_update() {
     if (_auto_update_thread.joinable()) {
@@ -83,6 +111,7 @@ app& app::set_root_path(str_t path) {
     rectify_path(path);
     std::unique_lock __lck(_paths_mut);
     _dumper->_root_path = std::move(path);
+    _dumper->_scan_roots.clear();
     return *this;
 }
 
@@ -131,7 +160,7 @@ app& app::erase_start_path(const str_t& path) {
     return *this;
 }
 
-app& app::read_conf(str_t path) {
+app& app::read_conf(str_t path, const before_db_open& before_open) {
     if (!path.empty())
         _conf_path = std::move(path);
 #if !defined(_WIN32) || defined(_MSC_VER)
@@ -151,6 +180,7 @@ app& app::read_conf(str_t path) {
     std::getline(ifs, conf_cont, NATIVE_PATH('\0'));
     sv_t conf_sv(conf_cont);
 
+    std::vector<str_t> roots;
     int last_at = -1;
     while (!conf_sv.empty()) {
         auto [cur_sz, cur_tok] =
@@ -159,16 +189,27 @@ app& app::read_conf(str_t path) {
 
         switch (last_at) {
         case 0: // DB_PATH
+            if (before_open) before_open(cur_tok);
             _dumper.reset(new dmp::dumper(cur_tok, _pool)); 
             last_at = -1; break;
         case 1: // ROOT_PATH
-            set_root_path(cur_tok);
+            rectify_path(cur_tok);
+            roots.push_back(std::move(cur_tok));
             last_at = -1; break;
         case 2: // IGNORED_PATH
             add_ignored_path(cur_tok);
             last_at = -1; break;
         case 3: // SLOW_PATH
             add_slow_path(cur_tok);
+            last_at = -1; break;
+
+        case 4: // IGNORED_GLOB
+            if (cur_tok.empty())
+                throw std::invalid_argument("IGNORED_GLOB requires a pattern");
+            _dumper->_pruned_globs.push_back(std::move(cur_tok));
+            last_at = -1; break;
+        case 5: // IGNORED_REGEX
+            _dumper->add_pruned_regex(std::move(cur_tok));
             last_at = -1; break;
 
         default:
@@ -180,6 +221,14 @@ app& app::read_conf(str_t path) {
             } else if (cur_tok == NATIVE_PATH("IGNORED_PATH")) {
                 if (_dumper == nullptr) goto warning;
                 last_at = 2;
+            } else if (cur_tok == NATIVE_PATH("IGNORED_GLOB")) {
+                if (_dumper == nullptr)
+                    throw std::invalid_argument("DB_PATH must precede IGNORED_GLOB");
+                last_at = 4;
+            } else if (cur_tok == NATIVE_PATH("IGNORED_REGEX")) {
+                if (_dumper == nullptr)
+                    throw std::invalid_argument("DB_PATH must precede IGNORED_REGEX");
+                last_at = 5;
             } else if (cur_tok == NATIVE_PATH("SLOW_PATH")) {
                 if (_dumper == nullptr) goto warning;
                 last_at = 3;
@@ -192,6 +241,24 @@ app& app::read_conf(str_t path) {
     }
     if (_dumper == nullptr)
         throw std::runtime_error("Invalid conf file: must contain DB_PATH");
+    if (last_at == 4 || last_at == 5)
+        throw std::invalid_argument("IGNORED_GLOB or IGNORED_REGEX is missing a pattern");
+    std::sort(roots.begin(), roots.end());
+    std::vector<str_t> independent_roots;
+    for (const auto& root : roots) {
+        const bool covered = std::any_of(independent_roots.begin(), independent_roots.end(),
+            [&](const str_t& parent) {
+                return root == parent || parent.size() == 1 ||
+                    (root.compare(0, parent.size(), parent) == 0 &&
+                     root[parent.size()] == separator);
+            });
+        if (!covered)
+            independent_roots.push_back(root);
+    }
+    if (independent_roots.size() == 1)
+        set_root_path(std::move(independent_roots.front()));
+    else
+        _dumper->_scan_roots = std::move(independent_roots);
     return *this;
 }
 
@@ -210,11 +277,29 @@ app& app::write_conf(str_t path) {
     ofs.imbue(std::locale("en_US.utf8"));
 #endif
     ofs << NATIVE_PATH("DB_PATH `") << db_path() << char_t('`');
-    ofs << NATIVE_PATH("\nROOT_PATH `") << _dumper->_root_path << char_t('`');
+    if (_dumper->_scan_roots.empty())
+        ofs << NATIVE_PATH("\nROOT_PATH `") << _dumper->_root_path << char_t('`');
+    else
+        for (const auto& root : _dumper->_scan_roots)
+            ofs << NATIVE_PATH("\nROOT_PATH `") << root << char_t('`');
     for (const auto& p : _dumper->_noconcur_paths)
         ofs << NATIVE_PATH("\nSLOW_PATH `") << p << char_t('`');
     for (const auto& p : _dumper->_pruned_paths)
         ofs << NATIVE_PATH("\nIGNORED_PATH `") << p << char_t('`');
+    auto write_pattern = [&](const char_t* directive, const str_t& pattern) {
+        ofs << char_t('\n') << directive << NATIVE_PATH(" `");
+        for (char_t ch : pattern) {
+            if (ch == char_t('`'))
+                ofs << NATIVE_PATH("`\"`\"`");
+            else
+                ofs.put(ch);
+        }
+        ofs.put(char_t('`'));
+    };
+    for (const auto& glob : _dumper->_pruned_globs)
+        write_pattern(NATIVE_PATH("IGNORED_GLOB"), glob);
+    for (const auto& regex : _dumper->_pruned_regexes)
+        write_pattern(NATIVE_PATH("IGNORED_REGEX"), regex.first);
     ofs.put(char_t('\n'));
     return *this;
 }
@@ -278,7 +363,7 @@ app::~app() {
 }
 
 #ifndef _WIN32
-app app::os_default(fifo_thpool& pool) {
+app app::os_default(fifo_thpool& pool, const before_db_open& before_open) {
     std::string conf_dir = ::getenv("HOME") ? ::getenv("HOME") : "/var/tmp";
     ::mkdir((conf_dir += "/.config").c_str(), 0755);
     ::mkdir((conf_dir += "/orie").c_str(), 0700);
@@ -286,14 +371,16 @@ app app::os_default(fifo_thpool& pool) {
 
     try {
         // Use existing conf file when possible
-        res.read_conf(conf_dir + "/default.txt");
+        res.read_conf(conf_dir + "/default.txt", before_open);
         return res;
     } catch (std::runtime_error& e) {
         std::cerr << e.what() << "; initializing default configuration.\n";
     }
 
     // What if setting default db path throws for reasons like unreadable HOME?
-    res.set_db_path((conf_dir + "/default.db").c_str())
+    const auto default_db = conf_dir + "/default.db";
+    if (before_open) before_open(default_db);
+    res.set_db_path(default_db.c_str())
        .set_root_path("/")
 #ifdef MAC_OS_X_VERSION_10_0
        .add_ignored_path("/System/Library")
@@ -320,7 +407,7 @@ app app::os_default(fifo_thpool& pool) {
 }
 
 #else // Windows
-app app::os_default(fifo_thpool& pool) {
+app app::os_default(fifo_thpool& pool, const before_db_open& before_open) {
     wchar_t pathBuf[256];
     auto pathLen = ::GetEnvironmentVariableW(L"AppData", pathBuf, 230);
     if (pathLen == 0 || pathLen >= 230) {
@@ -332,7 +419,7 @@ app app::os_default(fifo_thpool& pool) {
     app res(pool);
     std::wstring confDir = pathBuf;
     try {
-        res.read_conf(confDir + L"\\.orie\\default.txt");
+        res.read_conf(confDir + L"\\.orie\\default.txt", before_open);
         return res;
     } catch (std::runtime_error& e) {
         std::cerr << e.what() << "; initializing default configuration.\n";

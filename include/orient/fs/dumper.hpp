@@ -2,6 +2,7 @@
 #include <orient/fs/trigram.hpp>
 #include <orient/util/fifo_thpool.hpp>
 #include <orient/util/file_mem_chunk.hpp>
+#include <pcre2.h>
 
 namespace orie {
 namespace dmp {
@@ -20,10 +21,14 @@ public:
 
     // The path to start scanning filesystem
     str_t _root_path;
+    std::vector<str_t> _scan_roots;
     // The paths not to scan
     // All path must be absolute (start with slash) and have no extra slash
     // or they will be made so during database rebuild.
     std::vector<str_t> _pruned_paths;
+    std::vector<str_t> _pruned_globs;
+    std::vector<std::pair<str_t, std::shared_ptr<pcre2_code>>> _pruned_regexes;
+    void add_pruned_regex(str_t pattern);
     // The paths where read operations would not be concurrent
     // Usually mount points of spinninf disks
     // All path must be absolute (start with slash) and have no extra slash
@@ -45,7 +50,8 @@ private:
 
 public:
     dumper(sv_t database_path, fifo_thpool& pool);
-    void rebuild_database();
+    void rebuild_database(bool check_single_root = false);
+    bool is_pruned(const str_t& fullp);
     void move_file(str_t path);
 
     // The position `batch`th batch is at, in its chunk in forward index
@@ -82,8 +88,6 @@ public:
     }
 
 private:
-    // Simple std::find
-    bool is_pruned(const str_t& fullp);
     bool is_noconcur(const str_t& fullp);
 
     // Basename of child dirs and basenames of child files

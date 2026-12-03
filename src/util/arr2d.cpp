@@ -48,7 +48,7 @@ void arr2d_writer::append_pending_to_file() {
             throw std::runtime_error("Open failed: " + _saving_path);
     }
 #endif
-    fseek(fp, 0, SEEK_END);
+    bool failed = fseek(fp, 0, SEEK_END) != 0;
 
     // Write number of rows; only std::bad_alloc exception since then
     uint32_t towrite = static_cast<uint32_t>(_data_pending.size());
@@ -77,17 +77,19 @@ void arr2d_writer::append_pending_to_file() {
         d.clear();
 
         // In header section, write offset to line data
-        fseek(fp, hdr_off, SEEK_SET);
+        failed |= fseek(fp, hdr_off, SEEK_SET) != 0;
         fwrite(&line_off, sizeof(uint32_t), 1, fp);
         hdr_off += sizeof(uint32_t);
         line_off += 1 + cmprs_len;
-        fseek(fp, 0, SEEK_END);
+        failed |= fseek(fp, 0, SEEK_END) != 0;
     }
 
     // Write one-past-end pos of all data (start of next page) in header
-    fseek(fp, hdr_off, SEEK_SET);
+    failed |= fseek(fp, hdr_off, SEEK_SET) != 0;
     fwrite(&line_off, sizeof(uint32_t), 1, fp);
-    fclose(fp);
+    failed |= ferror(fp) != 0;
+    if (fclose(fp) != 0 || failed)
+        throw std::runtime_error("Cannot write inverted index");
 }
 
 #define THROW_SYS_ERROR throw \

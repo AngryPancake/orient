@@ -1,4 +1,5 @@
 #include <orient/app.hpp>
+#include "watch_db.hpp"
 #include <orient/fs_pred_tree/fs_expr_builder.hpp>
 #define ERR_N_DIE(msg, retval) do { \
     orie::NATIVE_STDOUT<<NATIVE_PATH(msg); \
@@ -26,18 +27,37 @@ try {
     int expr_since = 1;
     bool updatedb_flag = false, startpath_flag = false;
     orie::fifo_thpool pool;
-    orie::app app(orie::app::os_default(pool));
+    bool watchdb = false;
+    orie::app::before_db_open before_open;
+#ifdef __linux__
+    orie::cli_db_lock db_lock;
+    bool exclusive = false;
+    for (int i = 1; i < argc; ++i) {
+        if (orie::sv_t(argv[i]) == "-conf") ++i;
+        else if (orie::sv_t(argv[i]) == "-updatedb") exclusive = true;
+        else if (orie::sv_t(argv[i]) != "-watchdb" &&
+                 (argv[i][0] == '-' || orie::sv_t(argv[i]) == "(" ||
+                  orie::sv_t(argv[i]) == "!")) break;
+    }
+    before_open = [&](const orie::str_t& path) { db_lock.open(path, exclusive); };
+#endif
+    orie::app app(pool);
+    if (argc < 2 || orie::sv_t(argv[1]) != NATIVE_SV("-conf"))
+        app = orie::app::os_default(pool, before_open);
     while (expr_since < argc) {
-        // -conf is the only global option implemented :(
         // More would be added if a non-bloated argparser is found :(
         // (No hashmap, set, string or vector; only string_view, array, ...)
         if (NATIVE_SV("-conf") == argv[expr_since]) {
-            if (expr_since + 1 == argc || !app.read_conf(argv[expr_since + 1])) {
+            if (expr_since + 1 == argc || !app.read_conf(argv[expr_since + 1], before_open)) {
                 ERR_N_DIE("Unable to read configuration.\n", 3);
             } else {
                 expr_since += 2;
                 continue;
             }
+        } else if (NATIVE_SV("-watchdb") == argv[expr_since]) {
+            watchdb = true;
+            ++expr_since;
+            continue;
         } else if (NATIVE_SV("-updatedb") == argv[expr_since]) {
             updatedb_flag = true;
             ++expr_since;
@@ -61,6 +81,16 @@ try {
     }
 
     // Parsing arguments finished; start doing stuff
+    if (watchdb) {
+        if (updatedb_flag || startpath_flag || expr_since != argc)
+            ERR_N_DIE("-watchdb takes only the optional -conf argument.\n", 3);
+#ifdef __linux__
+        orie::watch_db(app, db_lock);
+        return 0;
+#else
+        ERR_N_DIE("-watchdb requires Linux.\n", 3);
+#endif
+    }
     if (updatedb_flag)
         app.update_db();
     if (!app.has_data())
